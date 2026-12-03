@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,7 @@ import (
 )
 
 // RunBuildx executes the Docker buildx command in the specified directory
-func RunBuildx(workDir, dockerfile, buildcontext string, tags []string, push bool, noCache bool, out io.Writer) error {
+func RunBuildx(workDir, dockerfile, buildcontext string, tags []string, push bool, noCache bool, timeout time.Duration, out io.Writer) error {
 	args := []string{"buildx", "build"}
 	args = append(args, "--progress=plain")
 
@@ -41,17 +42,27 @@ func RunBuildx(workDir, dockerfile, buildcontext string, tags []string, push boo
 	cmdString := fmt.Sprintf("docker %s\n", strings.Join(args, " "))
 	out.Write([]byte(fmt.Sprintf("\nEXEC: %s\n", cmdString)))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	if timeout <= 0 {
+		timeout = 30 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	cmd := exec.Command("docker", args...)
+	// CommandContext ties the process to the timeout. On timeout we first send an
+	// interrupt so the docker CLI cancels the build on the daemon cleanly, and only
+	// force-kill it if it hasn't exited 30 seconds later.
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 30 * time.Second
 	cmd.Dir = workDir
 	cmd.Stdout = out
 	cmd.Stderr = out
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("build timed out after 30 minutes")
+			msg := fmt.Sprintf("build timed out after %v", timeout)
+			out.Write([]byte("\n--- " + msg + " ---\n"))
+			return fmt.Errorf("%s", msg)
 		}
 		return fmt.Errorf("build failed: %v", err)
 	}

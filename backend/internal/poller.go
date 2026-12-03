@@ -46,28 +46,45 @@ func (s *Scheduler) pollProjects() {
 		log.Printf("Polling error fetching projects: %v", err)
 		return
 	}
-	defer rows.Close()
-	settings := LoadSettings(s.cfg.DataDir)
+
+	// Read the whole list and close the query BEFORE any network calls.
+	// Holding a read open while running `git ls-remote` for every project used to
+	// block the builds this loop starts from writing to SQLite for minutes,
+	// which ended in "database is locked" and a crash.
+	type pollTarget struct {
+		id             int
+		repoURL        string
+		branch         string
+		lastCommit     string
+		hasBuiltBefore bool
+	}
+	var targets []pollTarget
 	for rows.Next() {
-		var id int
-		var repoURL, branch string
-		if err := rows.Scan(&id, &repoURL, &branch); err != nil {
-			continue
+		var t pollTarget
+		if err := rows.Scan(&t.id, &t.repoURL, &t.branch); err == nil {
+			targets = append(targets, t)
 		}
+	}
+	rows.Close()
+
+	for i := range targets {
+		err := s.db.QueryRow("SELECT last_commit_built FROM state WHERE project_id = ?", targets[i].id).Scan(&targets[i].lastCommit)
+		targets[i].hasBuiltBefore = err == nil
+	}
+
+	settings := LoadSettings(s.cfg.DataDir)
+	for _, t := range targets {
+		id := t.id
 
 		// Check remote commit without cloning
-		remoteCommit, err := GetRemoteCommitHash(repoURL, branch, settings.GHToken)
+		remoteCommit, err := GetRemoteCommitHash(t.repoURL, t.branch, settings.GHToken)
 		if err != nil {
 			log.Printf("[Project %d] Failed to check remote commit: %v", id, err)
 			continue
 		}
 
-		// Compare with state
-		var lastCommit string
-		err = s.db.QueryRow("SELECT last_commit_built FROM state WHERE project_id = ?", id).Scan(&lastCommit)
-		
-		if err == sql.ErrNoRows || remoteCommit != lastCommit {
-			log.Printf("[Project %d] Update detected! Triggering build.", id)
+		if !t.hasBuiltBefore || remoteCommit != t.lastCommit {
+			log.Printf("[Project %d] Update detected! Queuing build.", id)
 			go func(projectID int) {
 				if err := ExecuteBuild(s.db, s.cfg, projectID, false, false); err != nil {
 					log.Printf("[Project %d] Automated build failed: %v", projectID, err)

@@ -18,7 +18,12 @@ func BroadcastEvent(message string) {
 	clientsMu.Lock()
 	defer clientsMu.Unlock()
 	for client := range clients {
-		client <- message
+		// Never block: a slow or closing browser tab must not stall builds.
+		// Events are just "refresh" hints, so dropping one for a busy client is fine.
+		select {
+		case client <- message:
+		default:
+		}
 	}
 }
 
@@ -28,8 +33,8 @@ func HandleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	clientChan := make(chan string)
-	
+	clientChan := make(chan string, 16)
+
 	clientsMu.Lock()
 	clients[clientChan] = true
 	clientsMu.Unlock()
@@ -39,7 +44,6 @@ func HandleSSE(w http.ResponseWriter, r *http.Request) {
 		clientsMu.Lock()
 		delete(clients, clientChan)
 		clientsMu.Unlock()
-		close(clientChan)
 	}()
 
 	for {
