@@ -4,6 +4,7 @@ package internal
 import (
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -20,6 +21,33 @@ type Config struct {
 	MaxConcurrentBuilds int
 	// BuildTimeout kills a docker build that runs longer than this.
 	BuildTimeout time.Duration
+	// PushRegistry, if set, is the address the host Docker daemon pushes to instead of
+	// RegistryURL (e.g. "localhost:5000"), so pushes skip any reverse proxy in front of
+	// the registry. Images are still named and pulled as RegistryURL/<name>.
+	PushRegistry string
+	// RegistryAPI, if set, is the base URL Shipper itself uses for registry API calls
+	// such as deleting tags (e.g. "http://oci_registry:5000"). Default: https://RegistryURL.
+	RegistryAPI string
+}
+
+// PushRef rewrites an image reference on RegistryURL to the push registry.
+// References on any other registry are returned unchanged.
+func (c Config) PushRef(ref string) string {
+	if c.PushRegistry == "" || c.PushRegistry == c.RegistryURL {
+		return ref
+	}
+	if rest, ok := strings.CutPrefix(ref, c.RegistryURL+"/"); ok {
+		return c.PushRegistry + "/" + rest
+	}
+	return ref
+}
+
+// RegistryAPIBase is the base URL for registry HTTP API calls, without a trailing slash.
+func (c Config) RegistryAPIBase() string {
+	if c.RegistryAPI != "" {
+		return strings.TrimRight(c.RegistryAPI, "/")
+	}
+	return "https://" + c.RegistryURL
 }
 
 // LoadConfig parses environment variables and returns a populated Config
@@ -34,6 +62,8 @@ func LoadConfig() Config {
 		RegistryContainer: getEnv("SHIPPER_REGISTRY_CONTAINER", "shipper_registry"),
 		MaxConcurrentBuilds: getEnvInt("SHIPPER_MAX_CONCURRENT_BUILDS", 1),
 		BuildTimeout:        getEnvDuration("SHIPPER_BUILD_TIMEOUT", 30*time.Minute),
+		PushRegistry:        getEnv("SHIPPER_PUSH_REGISTRY", ""),
+		RegistryAPI:         getEnv("SHIPPER_REGISTRY_API", ""),
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"database/sql"
 	"strconv"
+	"time"
 )
 
 // compareVersions returns true if v1 is strictly numerically greater than v2
@@ -35,7 +36,7 @@ func compareVersions(v1, v2 string) bool {
 }
 
 // ApplyRetentionPolicy keeps 'latest' and the highest patch of each minor version
-func ApplyRetentionPolicy(db *sql.DB, projectID int, registryURL, repository string, currentVersions []string, policy string) error {
+func ApplyRetentionPolicy(db *sql.DB, projectID int, cfg Config, repository string, currentVersions []string, policy string) error {
 	// If policy is "all", we skip cleanup entirely
 	if policy == "all" {
 		return nil
@@ -68,7 +69,7 @@ func ApplyRetentionPolicy(db *sql.DB, projectID int, registryURL, repository str
 		if !keepMap[v] && !strings.HasPrefix(v, "commit-") {
 			fmt.Printf("Untagging old version: %s:%s\n", repository, v)
 			
-			err := deleteRegistryTag(registryURL, repository, v)
+			err := deleteRegistryTag(cfg, repository, v)
 			if err != nil {
 				// If it's a 404, it's already gone from the registry! We just need to sync the DB.
 				if strings.Contains(err.Error(), "404") {
@@ -88,20 +89,39 @@ func ApplyRetentionPolicy(db *sql.DB, projectID int, registryURL, repository str
 	return nil
 }
 
-func deleteRegistryTag(registryURL, repository, tag string) error {
-	client := &http.Client{}
+// manifestAccept lists every manifest type we may find in the registry, so the HEAD
+// request returns the digest the tag really points at. The default "docker" buildx
+// driver pushes plain Docker v2 manifests, but a docker-container builder pushes OCI
+// image indexes; asking only for Docker v2 would then resolve to the wrong digest.
+var manifestAccept = strings.Join([]string{
+	"application/vnd.oci.image.index.v1+json",
+	"application/vnd.oci.image.manifest.v1+json",
+	"application/vnd.docker.distribution.manifest.list.v2+json",
+	"application/vnd.docker.distribution.manifest.v2+json",
+}, ", ")
+
+var registryClient = &http.Client{Timeout: 30 * time.Second}
+
+func deleteRegistryTag(cfg Config, repository, tag string) error {
+	client := registryClient
 	repoName := repository
-	prefix := registryURL + "/"
-	if after, ok :=strings.CutPrefix(repoName, prefix); ok  {
-		repoName = after
+	for _, host := range []string{cfg.RegistryURL, cfg.PushRegistry} {
+		if host == "" {
+			continue
+		}
+		if after, ok := strings.CutPrefix(repoName, host+"/"); ok {
+			repoName = after
+			break
+		}
 	}
-	url := fmt.Sprintf("https://%s/v2/%s/manifests/%s", registryURL, repoName, tag)
-	
+	base := cfg.RegistryAPIBase()
+	url := fmt.Sprintf("%s/v2/%s/manifests/%s", base, repoName, tag)
+
 	req, err := http.NewRequest("HEAD", url, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Accept", "application/vnd.docker.distribution.manifest.v2+json")
+	req.Header.Set("Accept", manifestAccept)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -118,7 +138,7 @@ func deleteRegistryTag(registryURL, repository, tag string) error {
 		return fmt.Errorf("no digest header returned")
 	}
 
-	deleteUrl := fmt.Sprintf("https://%s/v2/%s/manifests/%s", registryURL, repoName, digest)
+	deleteUrl := fmt.Sprintf("%s/v2/%s/manifests/%s", base, repoName, digest)
 	delReq, _ := http.NewRequest("DELETE", deleteUrl, nil)
 	
 	delResp, err := client.Do(delReq)

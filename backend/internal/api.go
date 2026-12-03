@@ -228,7 +228,7 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 				var version string
 				if rows.Scan(&version) == nil {
 					// Vaporize the manifest from the OCI registry
-					deleteRegistryTag(s.cfg.RegistryURL, imageName, version)
+					deleteRegistryTag(s.cfg, imageName, version)
 				}
 			}
 		}
@@ -260,7 +260,7 @@ func (s *Server) handleDeleteBuild(w http.ResponseWriter, r *http.Request) {
 		WHERE b.id = ?`, buildID).Scan(&logsPath, &version, &imageName)
 
 	if err == nil {
-		delErr := deleteRegistryTag(s.cfg.RegistryURL, imageName, version)
+		delErr := deleteRegistryTag(s.cfg, imageName, version)
 		if delErr != nil {
 			log.Printf("Note: Failed to delete build %s from registry (may already be deleted): %v", version, delErr)
 		} else {
@@ -507,7 +507,7 @@ func (s *Server) handleDeleteBuildTag(w http.ResponseWriter, r *http.Request) {
 	dummyImageTag := fmt.Sprintf("%s:%s", imageName, tag)
 
 	// Build and push the empty image to steal the tag pointer away from the real build
-	cmd := exec.Command("docker", "buildx", "build", "--push", "-t", dummyImageTag, ".")
+	cmd := exec.Command("docker", "buildx", "build", "--push", "-t", s.cfg.PushRef(dummyImageTag), ".")
 	cmd.Dir = tmpDir
 	if err := cmd.Run(); err != nil {
 		log.Printf("Failed to push dummy image for untagging: %v", err)
@@ -515,7 +515,7 @@ func (s *Server) handleDeleteBuildTag(w http.ResponseWriter, r *http.Request) {
 
 	// --- 2. DELETE THE DUMMY DIGEST ---
 	// deleteRegistryTag will now target the useless dummy image, leaving your real build safe!
-	_ = deleteRegistryTag(s.cfg.RegistryURL, imageName, tag)
+	_ = deleteRegistryTag(s.cfg, imageName, tag)
 
 	// 3. Delete from our SQLite Database
 	s.db.Exec("DELETE FROM tags WHERE build_id = ? AND tag = ?", buildID, tag)

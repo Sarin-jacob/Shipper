@@ -102,6 +102,22 @@ Shipper is highly configurable via environment variables:
 | `SHIPPER_DATA_DIR` | `./data` | Where SQLite DB and text logs are stored. |
 | `SHIPPER_STATIC_DIR` | `./static` | Path to the compiled frontend UI files. |
 | `SHIPPER_REGISTRY_CONTAINER` | `shipper_registry` | Name of the registry container (for GC). |
+| `SHIPPER_MAX_CONCURRENT_BUILDS` | `1` | How many builds may run at once across all projects. Extra builds wait in a queue. |
+| `SHIPPER_BUILD_TIMEOUT` | `30m` | A `docker buildx build` running longer than this is cancelled and marked failed. |
+| `SHIPPER_PUSH_REGISTRY` | *(empty)* | Address the host Docker daemon pushes to instead of `SHIPPER_REGISTRY`, e.g. `localhost:5000`. See below. |
+| `SHIPPER_REGISTRY_API` | `https://<SHIPPER_REGISTRY>` | Base URL Shipper uses for registry API calls (deleting old tags), e.g. `http://shipper_registry:5000`. |
+
+### Pushing straight to a local registry
+
+Builds are pushed by the **host's** Docker daemon, not by the Shipper container. If `SHIPPER_REGISTRY` is a public name behind a reverse proxy or tunnel (Traefik, Cloudflare, Tailscale…), every push of every layer goes out through that proxy even when the registry runs on the same machine. Large layers can then time out with `Client Closed Request`.
+
+To push locally while still pulling by the public name:
+
+1. Publish the registry on the host's loopback only: `ports: ["127.0.0.1:5000:5000"]`.
+2. Set `SHIPPER_PUSH_REGISTRY=localhost:5000`. Docker allows plain HTTP to `localhost` by default.
+3. Set `SHIPPER_REGISTRY_API=http://<registry container name>:5000` (Shipper and the registry must share a Docker network).
+
+Images are still named `SHIPPER_REGISTRY/<name>` in the UI and can be pulled from there; both names point at the same registry storage.
 
 ---
 

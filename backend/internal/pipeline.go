@@ -188,6 +188,13 @@ func runPipeline(db *sql.DB, cfg Config, projectID int, isManual bool, noCache b
 	
 	tags := GenerateTags(imageName, newVersion, commitHash, customTags)
 
+	// What the daemon actually pushes to. Same registry storage, but with
+	// SHIPPER_PUSH_REGISTRY set it skips the reverse proxy in front of the registry.
+	pushTags := make([]string, len(tags))
+	for i, t := range tags {
+		pushTags[i] = cfg.PushRef(t)
+	}
+
 	// Record start
 	buildID, err := recordBuildStart(db, projectID, newVersion, commitHash)
 	if err != nil {
@@ -222,7 +229,10 @@ func runPipeline(db *sql.DB, cfg Config, projectID int, isManual bool, noCache b
 
 	// Pass the context (like ./backend) to RunBuildx
 	log.Printf("[Project %d] Building %s context (%s)...", projectID, activeTarget.Type, activeTarget.File)
-	buildErr := RunBuildx(workDir, activeTarget.Dockerfile, activeTarget.Context, tags, true, noCache, cfg.BuildTimeout, logFile)
+	if pushTags[0] != tags[0] {
+		logFile.Write([]byte(fmt.Sprintf("Pushing via %s (pull as %s)\n", cfg.PushRegistry, cfg.RegistryURL)))
+	}
+	buildErr := RunBuildx(workDir, activeTarget.Dockerfile, activeTarget.Context, pushTags, true, noCache, cfg.BuildTimeout, logFile)
 	logFile.Close()
 
 	if buildErr == nil {
@@ -233,7 +243,7 @@ func runPipeline(db *sql.DB, cfg Config, projectID int, isManual bool, noCache b
 					log.Printf("Note: Failed to remove local image cache %s: %v", t, err)
 				}
 			}
-		}(tags)
+		}(pushTags)
 	}
 
 	// ... [THE REST OF FINALIZE REMAINS EXACTLY THE SAME] ...
@@ -264,7 +274,7 @@ func runPipeline(db *sql.DB, cfg Config, projectID int, isManual bool, noCache b
 	if status == "success" {
 		go func() {
 			allVersions := fetchAllVersions(db, projectID)
-			ApplyRetentionPolicy(db, projectID, cfg.RegistryURL, imageName, allVersions, settings.RetentionPolicy)
+			ApplyRetentionPolicy(db, projectID, cfg, imageName, allVersions, settings.RetentionPolicy)
 			if err := RunGarbageCollection(cfg.RegistryContainer); err != nil {
 				log.Printf("Registry GC error: %v", err)
 			}
