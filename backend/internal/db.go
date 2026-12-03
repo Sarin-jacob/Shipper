@@ -27,7 +27,10 @@ type Project struct {
 
 // InitDB creates the connection and ensures our schema exists
 func InitDB(dbPath string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite3", dbPath)
+	// WAL lets readers and a writer work at the same time, and busy_timeout makes
+	// concurrent writers wait for the lock instead of failing with "database is locked".
+	dsn := "file:" + dbPath + "?_journal_mode=WAL&_busy_timeout=10000&_synchronous=NORMAL"
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, err
 	}

@@ -3,6 +3,7 @@ package internal
 
 import (
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -15,6 +16,10 @@ type Config struct {
 	DataDir      string
 	StaticDir    string
 	RegistryContainer string
+	// MaxConcurrentBuilds caps how many builds run at once across all projects.
+	MaxConcurrentBuilds int
+	// BuildTimeout kills a docker build that runs longer than this.
+	BuildTimeout time.Duration
 }
 
 // LoadConfig parses environment variables and returns a populated Config
@@ -27,7 +32,19 @@ func LoadConfig() Config {
 		DataDir:      getEnv("SHIPPER_DATA_DIR", "./data"),
 		StaticDir:    getEnv("SHIPPER_STATIC_DIR", "./static"),
 		RegistryContainer: getEnv("SHIPPER_REGISTRY_CONTAINER", "shipper_registry"),
+		MaxConcurrentBuilds: getEnvInt("SHIPPER_MAX_CONCURRENT_BUILDS", 1),
+		BuildTimeout:        getEnvDuration("SHIPPER_BUILD_TIMEOUT", 30*time.Minute),
 	}
+}
+
+// getEnvInt parses a positive integer from env or returns the fallback
+func getEnvInt(key string, fallback int) int {
+	if value, exists := os.LookupEnv(key); exists {
+		if n, err := strconv.Atoi(value); err == nil && n > 0 {
+			return n
+		}
+	}
+	return fallback
 }
 
 // getEnv fetches a string from env or returns the fallback

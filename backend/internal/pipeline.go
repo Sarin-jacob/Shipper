@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -15,17 +16,59 @@ import (
 
 var buildLocks sync.Map
 
+// buildSlots limits how many builds run at the same time across all projects.
+// Extra builds wait here in line instead of all hitting Docker at once.
+var (
+	buildSlots     chan struct{}
+	buildSlotsOnce sync.Once
+)
+
+func acquireBuildSlot(cfg Config) func() {
+	buildSlotsOnce.Do(func() {
+		n := cfg.MaxConcurrentBuilds
+		if n < 1 {
+			n = 1
+		}
+		buildSlots = make(chan struct{}, n)
+	})
+	buildSlots <- struct{}{}
+	return func() { <-buildSlots }
+}
+
 // ExecuteBuild runs the full CI/CD pipeline
-func ExecuteBuild(db *sql.DB, cfg Config, projectID int, isManual bool, noCache bool) error {
+func ExecuteBuild(db *sql.DB, cfg Config, projectID int, isManual bool, noCache bool) (retErr error) {
 	lockObj, _ := buildLocks.LoadOrStore(projectID, &sync.Mutex{})
 	mutex := lockObj.(*sync.Mutex)
 
 	if !mutex.TryLock() {
-		log.Printf("[Project %d] Build already in progress. Ignoring duplicate trigger.", projectID)
+		log.Printf("[Project %d] Build already in progress or queued. Ignoring duplicate trigger.", projectID)
 		return nil
 	}
 	defer mutex.Unlock()
 
+	log.Printf("[Project %d] Waiting for a free build slot...", projectID)
+	release := acquireBuildSlot(cfg)
+	defer release()
+
+	// A bug in one build must never crash the whole server (and kill every other build).
+	var buildID int64
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[Project %d] PANIC in build pipeline: %v\n%s", projectID, r, debug.Stack())
+			retErr = fmt.Errorf("internal error: %v", r)
+			if buildID != 0 {
+				recordBuildFinish(db, buildID, "failed")
+				BroadcastEvent("update")
+			}
+		}
+	}()
+
+	return runPipeline(db, cfg, projectID, isManual, noCache, &buildID)
+}
+
+// runPipeline does the actual clone, build, push and bookkeeping for one project.
+// It stores the build row id in startedID as soon as one exists, so callers can clean up.
+func runPipeline(db *sql.DB, cfg Config, projectID int, isManual bool, noCache bool, startedID *int64) error {
 	log.Printf("[Project %d] Starting build pipeline...", projectID)
 	settings := LoadSettings(cfg.DataDir)
 	// 1. Fetch project details
@@ -146,7 +189,11 @@ func ExecuteBuild(db *sql.DB, cfg Config, projectID int, isManual bool, noCache 
 	tags := GenerateTags(imageName, newVersion, commitHash, customTags)
 
 	// Record start
-	buildID := recordBuildStart(db, projectID, newVersion, commitHash)
+	buildID, err := recordBuildStart(db, projectID, newVersion, commitHash)
+	if err != nil {
+		return err
+	}
+	*startedID = buildID
 	BroadcastEvent("update")
 
 	// Execute Build
@@ -156,6 +203,8 @@ func ExecuteBuild(db *sql.DB, cfg Config, projectID int, isManual bool, noCache 
 
 	logFile, err := os.Create(logsPath)
 	if err != nil {
+		recordBuildFinish(db, buildID, "failed")
+		BroadcastEvent("update")
 		return fmt.Errorf("failed to create log file: %v", err)
 	}
 
@@ -173,7 +222,7 @@ func ExecuteBuild(db *sql.DB, cfg Config, projectID int, isManual bool, noCache 
 
 	// Pass the context (like ./backend) to RunBuildx
 	log.Printf("[Project %d] Building %s context (%s)...", projectID, activeTarget.Type, activeTarget.File)
-	buildErr := RunBuildx(workDir, activeTarget.Dockerfile, activeTarget.Context, tags, true, noCache, logFile)
+	buildErr := RunBuildx(workDir, activeTarget.Dockerfile, activeTarget.Context, tags, true, noCache, cfg.BuildTimeout, logFile)
 	logFile.Close()
 
 	if buildErr == nil {
@@ -227,24 +276,53 @@ func ExecuteBuild(db *sql.DB, cfg Config, projectID int, isManual bool, noCache 
 
 // --- DB Helpers ---
 
-func recordBuildStart(db *sql.DB, projectID int, version, commit string) int64 {
-	// 1. Check for an existing FAILED build for this exact commit
-	var oldID int
-	var oldLogPath string
-	err := db.QueryRow("SELECT id, logs_path FROM builds WHERE project_id = ? AND commit_hash = ? AND status = 'failed'", projectID, commit).Scan(&oldID, &oldLogPath)
-	
-	if err == nil {
-		// Found one! Delete the physical log file and the DB records
-		os.Remove(oldLogPath)
-		db.Exec("DELETE FROM tags WHERE build_id = ?", oldID)
-		db.Exec("DELETE FROM builds WHERE id = ?", oldID)
-		log.Printf("[Project %d] Removed previous failed build entry for commit %s", projectID, commit[:7])
+func recordBuildStart(db *sql.DB, projectID int, version, commit string) (int64, error) {
+	// 1. Insert the new build first, so a failure here never loses the old record.
+	res, err := db.Exec(`INSERT INTO builds (project_id, version, commit_hash, status, started_at) VALUES (?, ?, ?, 'building', ?)`, projectID, version, commit, time.Now())
+	if err != nil {
+		return 0, fmt.Errorf("failed to record build start: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("failed to read new build id: %w", err)
 	}
 
-	// 2. Insert the new build
-	res, _ := db.Exec(`INSERT INTO builds (project_id, version, commit_hash, status, started_at) VALUES (?, ?, ?, 'building', ?)`, projectID, version, commit, time.Now())
-	id, _ := res.LastInsertId()
-	return id
+	// 2. Replace any earlier FAILED build for this exact commit.
+	rows, err := db.Query("SELECT id, COALESCE(logs_path, '') FROM builds WHERE project_id = ? AND commit_hash = ? AND status = 'failed' AND id != ?", projectID, commit, id)
+	if err != nil {
+		log.Printf("[Project %d] Could not look up previous failed builds: %v", projectID, err)
+		return id, nil
+	}
+	type oldBuild struct {
+		id      int64
+		logPath string
+	}
+	var old []oldBuild
+	for rows.Next() {
+		var b oldBuild
+		if rows.Scan(&b.id, &b.logPath) == nil {
+			old = append(old, b)
+		}
+	}
+	rows.Close()
+
+	for _, b := range old {
+		if b.logPath != "" {
+			os.Remove(b.logPath)
+		}
+		db.Exec("DELETE FROM tags WHERE build_id = ?", b.id)
+		db.Exec("DELETE FROM builds WHERE id = ?", b.id)
+		log.Printf("[Project %d] Removed previous failed build entry for commit %s", projectID, shortHash(commit))
+	}
+
+	return id, nil
+}
+
+func shortHash(commit string) string {
+	if len(commit) > 7 {
+		return commit[:7]
+	}
+	return commit
 }
 
 func recordBuildFinish(db *sql.DB, buildID int64, status string) {
@@ -264,7 +342,11 @@ func saveLogs(dataDir string, projectID int, buildID int64, logs string) string 
 }
 
 func fetchAllVersions(db *sql.DB, projectID int) []string {
-	rows, _ := db.Query("SELECT version FROM builds WHERE project_id = ? AND status = 'success'", projectID)
+	rows, err := db.Query("SELECT version FROM builds WHERE project_id = ? AND status = 'success'", projectID)
+	if err != nil {
+		log.Printf("[Project %d] Failed to fetch versions: %v", projectID, err)
+		return nil
+	}
 	defer rows.Close()
 	var versions []string
 	for rows.Next() {

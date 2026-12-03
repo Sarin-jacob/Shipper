@@ -2,11 +2,13 @@
 package internal
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // CloneRepo performs a shallow clone of the target branch into destPath
@@ -14,7 +16,11 @@ func CloneRepo(repoURL, branch, destPath, ghToken, dataDir string) error {
 	// Inject the token safely
 	repoURL = InjectGHToken(repoURL, ghToken)
 
-	cmd := exec.Command("git", "clone", "--depth", "1", "--branch", branch, repoURL, destPath)
+	// A hung clone must not hold a build slot forever.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", "--branch", branch, repoURL, destPath)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	
 	output, err := cmd.CombinedOutput()
@@ -31,7 +37,7 @@ func CloneRepo(repoURL, branch, destPath, ghToken, dataDir string) error {
 		fmt.Printf("Warning: failed to set LFS storage path: %v\nOutput: %s", err, string(output))
 	}
 
-	lfsCmd := exec.Command("git", "lfs", "pull")
+	lfsCmd := exec.CommandContext(ctx, "git", "lfs", "pull")
 	lfsCmd.Dir = destPath
 	lfsCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if output, err := lfsCmd.CombinedOutput(); err != nil {
@@ -58,7 +64,10 @@ func GetLocalCommitHash(dir string) (string, error) {
 func GetRemoteCommitHash(repoURL, branch, ghToken string) (string, error) {
 	repoURL = InjectGHToken(repoURL, ghToken)
 
-	cmd := exec.Command("git", "ls-remote", repoURL, branch)
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", "ls-remote", repoURL, branch)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	
 	out, err := cmd.Output()
